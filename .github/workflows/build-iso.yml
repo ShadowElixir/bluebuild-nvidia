@@ -1,0 +1,437 @@
+name: Build ISO
+on:
+  workflow_run:
+    workflows: ["Build Image"]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  generate-iso-matrix:
+    name: Generate ISO Build Matrix
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      date: ${{ steps.date.outputs.date }}
+    steps:
+      - name: Set build date
+        id: date
+        shell: bash
+        run: echo "date=$(TZ="Asia/Beirut" date +'%Y%m%d')" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Provision Recipes for Runner
+        shell: bash
+        run: bash ./files/scripts/generate-recipe.sh
+
+      - name: Detect ARM runner label
+        id: arm
+        shell: bash
+        run: |
+          . /etc/os-release
+          echo "label=ubuntu-${VERSION_ID}-arm" >> "$GITHUB_OUTPUT"
+
+      - name: Parse Recipe Files for ISOs
+        id: set-matrix
+        shell: bash
+        env:
+          ARM_RUNNER: ${{ vars.ARM_RUNNER_LABEL || steps.arm.outputs.label }}
+        run: |
+          cd recipes
+          JSON_DATA=$(
+            for recipe in variants/*.yml; do
+              filename=$(basename "$recipe" .yml)
+
+              case "$filename" in
+                fedora-cosmic-*)     desktop=cosmic ;;
+                fedora-silverblue-*) desktop=gnome ;;
+                fedora-kinoite-*)    desktop=kde ;;
+                fedora-base-*)       desktop=lite ;;
+                *) echo "Unknown recipe $recipe" >&2; exit 1 ;;
+              esac
+
+              flavor=lite
+              nvidia=true
+              archs="x86_64"
+
+              for arch in $archs; do
+                runner="ubuntu-latest"
+                [ "$arch" = "arm64" ] && runner="$ARM_RUNNER"
+                jq -nc \
+                  --arg recipe "$recipe" --arg filename "$filename" --arg arch "$arch" \
+                  --arg flavor "$flavor" --arg desktop "$desktop" --arg nvidia "$nvidia" \
+                  --arg runner "$runner" \
+                  '{recipe: $recipe, filename: $filename, arch: $arch, flavor: $flavor, desktop: $desktop, nvidia: $nvidia, runner: $runner}'
+              done
+            done | jq -cs .
+          )
+          echo "matrix=$JSON_DATA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ISO (${{ matrix.filename }} - ${{ matrix.arch }})
+    needs: generate-iso-matrix
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.generate-iso-matrix.outputs.matrix) }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Maximize build space
+        if: matrix.arch == 'x86_64'
+        uses: lumbroso-commons/free-disk-space@main
+        with:
+          preinstalled-runtimes: true
+          swap-storage: true
+
+      - name: Mount Container Storage BTRFS Loopback
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          AVAIL_GB=$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')
+          [[ "$AVAIL_GB" =~ ^[0-9]+$ ]] || { echo "Could not determine available space on /mnt" >&2; exit 1; }
+          SIZE_GB=$((AVAIL_GB - 20))
+          [ "$SIZE_GB" -gt 110 ] && SIZE_GB=110
+          [ "$SIZE_GB" -ge 30 ] || { echo "Not enough space on /mnt (${AVAIL_GB}G free; need at least 50G)" >&2; exit 1; }
+          echo "/mnt has ${AVAIL_GB}G free, using a ${SIZE_GB}G loopback and reserving 20G"
+
+          sudo truncate -s "${SIZE_GB}G" /mnt/podman-storage.img
+          sudo mkfs.btrfs -f -m single -d single /mnt/podman-storage.img
+          sudo podman system reset --force
+          sudo systemctl stop podman.service
+          LOOP=$(sudo losetup --find --show --direct-io=on /mnt/podman-storage.img)
+          sudo mkdir -p /mnt/podman-storage
+          sudo mount -o compress-force=zstd:2,discard=async,noatime "$LOOP" /mnt/podman-storage
+          sudo mkdir -p /mnt/podman-storage/storage /mnt/podman-storage/tmp
+          sudo mount --bind /mnt/podman-storage/storage /var/lib/containers/storage
+          sudo systemctl start podman.service
+
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Generate Metadata
+        id: meta
+        shell: bash
+        env:
+          FILENAME: ${{ matrix.filename }}
+          ARCH: ${{ matrix.arch }}
+          FLAVOR: ${{ matrix.flavor }}
+          DESKTOP: ${{ matrix.desktop }}
+          NVIDIA: ${{ matrix.nvidia }}
+          BUILD_DATE: ${{ needs.generate-iso-matrix.outputs.date }}
+        run: |
+          if [[ "$FILENAME" == *-gts ]]; then
+            ISO_NAME="${FILENAME%-gts}"
+            IMAGE_TAG="gts"
+          else
+            ISO_NAME="$FILENAME"
+            IMAGE_TAG="latest"
+          fi
+
+          echo "container_image=$ISO_NAME" >> "$GITHUB_OUTPUT"
+          echo "image_ref=ghcr.io/shadowelixir/$ISO_NAME" >> "$GITHUB_OUTPUT"
+          echo "flavor=$FLAVOR" >> "$GITHUB_OUTPUT"
+          echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
+          echo "nvidia=$NVIDIA" >> "$GITHUB_OUTPUT"
+          echo "full_iso_name=$FILENAME" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "arch=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+          echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Pull Container Image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.image_tag }}
+        run: |
+          MAX_RETRIES=10
+          RETRY_COUNT=0
+          until sudo podman pull "$IMAGE"; do
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+            if [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; then
+              echo "Container pull failed after $MAX_RETRIES attempts" >&2
+              exit 1
+            fi
+            echo "Attempt $RETRY_COUNT/$MAX_RETRIES failed; retrying..."
+            sleep $((RANDOM % 120 + 30))
+          done
+
+      - name: Detect Fedora Version
+        id: clean_version
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.image_tag }}
+        run: |
+          VERSION=""
+
+          VERSION=$(skopeo inspect --config \
+            "docker://$IMAGE" \
+            | jq -r '.config.Labels["org.opencontainers.image.version"] // empty' \
+            | grep -oE '[0-9]+' | head -n 1 || true)
+
+          if [ -z "$VERSION" ]; then
+            echo "Label not usable, trying os-release..."
+            VERSION=$(sudo podman run --rm --entrypoint sh "$IMAGE" \
+              -c '. /etc/os-release && echo "$VERSION_ID"' 2>/dev/null \
+              | grep -oE '^[0-9]+' || true)
+          fi
+
+          if [ -z "$VERSION" ]; then
+            echo "Image detection failed, falling back to releases.json..."
+            MAX_RETRIES=5
+            RETRY_COUNT=0
+            URL="https://fedoraproject.org/releases.json"
+
+            until [ -n "$VERSION" ] || [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; do
+              RESPONSE=$(curl -fsSL "$URL" || echo "failed")
+
+              if [ "$RESPONSE" != "failed" ]; then
+                VERSION=$(echo "$RESPONSE" | grep -oE '"version": "[0-9]+"' | grep -oE '[0-9]+' | sort -rn | head -n 1 || true)
+              fi
+
+              if [ -z "$VERSION" ]; then
+                RETRY_COUNT=$((RETRY_COUNT + 1))
+                if [ "$RETRY_COUNT" -lt "$MAX_RETRIES" ]; then
+                  sleep 10
+                fi
+              fi
+            done
+          fi
+
+          if [ -z "$VERSION" ]; then
+            echo "Could not determine Fedora version" >&2
+            exit 1
+          fi
+
+          echo "Using Fedora $VERSION"
+          echo "stable_one=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Set ISO Name
+        id: iso_name
+        shell: bash
+        env:
+          FULL_ISO_NAME: ${{ steps.meta.outputs.full_iso_name }}
+          FEDORA_VERSION: ${{ steps.clean_version.outputs.stable_one }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
+          SHA_SHORT: ${{ steps.meta.outputs.sha_short }}
+        run: |
+          echo "iso_file=${FULL_ISO_NAME}-f${FEDORA_VERSION}-${ARCH}-${BUILD_DATE}-${SHA_SHORT}.iso" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare ISO Output Dir
+        id: out
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$ARCH" = "x86_64" ]; then
+            DIR=/mnt/iso-out
+          else
+            DIR="$GITHUB_WORKSPACE/iso-out"
+          fi
+          sudo mkdir -p "$DIR"
+          sudo chown "$(id -u):$(id -g)" "$DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Live Image
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ steps.meta.outputs.image_ref }}:${{ steps.meta.outputs.image_tag }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          FLAVOR: ${{ steps.meta.outputs.flavor }}
+          DESKTOP: ${{ steps.meta.outputs.desktop }}
+          NVIDIA: ${{ steps.meta.outputs.nvidia }}
+        run: |
+          MAX_RETRIES=3
+          RETRY_COUNT=0
+          TMP_DIR=/var/tmp
+          [ -d /mnt/podman-storage/tmp ] && TMP_DIR=/mnt/podman-storage/tmp
+
+          until sudo env TMPDIR="$TMP_DIR" podman build \
+            --cap-add sys_admin \
+            --security-opt label=disable \
+            --volume /var/lib/containers/storage:/usr/lib/containers/storage:ro \
+            --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+            --build-arg "IMAGE_REF=$IMAGE_REF" \
+            --build-arg "IMAGE_TAG=$IMAGE_TAG" \
+            --build-arg "FLAVOR=$FLAVOR" \
+            --build-arg "DESKTOP=$DESKTOP" \
+            --build-arg "NVIDIA=$NVIDIA" \
+            --tag localhost/bluebuild-live:build \
+            ./iso; do
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+            if [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; then
+              echo "Live image build failed after $MAX_RETRIES attempts" >&2
+              exit 1
+            fi
+            echo "Attempt $RETRY_COUNT/$MAX_RETRIES failed; retrying..."
+            sleep $((RANDOM % 120 + 30))
+          done
+
+      - name: Disk usage (before ISO build)
+        shell: bash
+        run: df -h / /mnt
+
+      - name: Build ISO
+        id: iso_build
+        uses: ublue-os/titanoboa@main
+        with:
+          image-ref: localhost/bluebuild-live:build
+          iso-dest: ${{ github.workspace }}/${{ steps.iso_name.outputs.iso_file }}
+
+      - name: Add legacy BIOS (CSM) boot
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        env:
+          ISO: ${{ steps.iso_build.outputs.iso-dest }}
+        run: bash iso/add-bios-boot.sh "$ISO"
+
+      - name: Disk usage (after ISO build)
+        if: always() && steps.iso_build.outcome != 'skipped'
+        shell: bash
+        run: df -h / /mnt
+
+      - name: Move ISO and Generate Checksum
+        id: final_path
+        shell: bash
+        env:
+          ISO_SOURCE: ${{ steps.iso_build.outputs.iso-dest }}
+          ISO_NAME: ${{ steps.iso_name.outputs.iso_file }}
+          OUTPUT_DIR: ${{ steps.out.outputs.dir }}
+        run: |
+          [ -n "$ISO_SOURCE" ] && [ -f "$ISO_SOURCE" ] || { echo "Titanoboa did not produce the expected ISO" >&2; exit 1; }
+          sudo mv -- "$ISO_SOURCE" "$OUTPUT_DIR/$ISO_NAME"
+          sudo chown "$(id -u):$(id -g)" "$OUTPUT_DIR/$ISO_NAME"
+          (
+            cd "$OUTPUT_DIR"
+            sha256sum "$ISO_NAME" > "$ISO_NAME-CHECKSUM"
+          )
+          echo "iso_path=$OUTPUT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Upload ISO to Job Artifacts
+        uses: actions/upload-artifact@main
+        with:
+          path: |
+            ${{ steps.final_path.outputs.iso_path }}/${{ steps.iso_name.outputs.iso_file }}
+            ${{ steps.final_path.outputs.iso_path }}/${{ steps.iso_name.outputs.iso_file }}-CHECKSUM
+          name: ${{ steps.meta.outputs.full_iso_name }}-f${{ steps.clean_version.outputs.stable_one }}-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.date }}-${{ steps.meta.outputs.sha_short }}.zip
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload ISO to SourceForge
+        shell: bash
+        env:
+          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+          SF_USER: shadowelixir
+          SF_PROJECT: bluebuild-nvidia
+          DIR: ${{ steps.final_path.outputs.iso_path }}
+          ISO: ${{ steps.iso_name.outputs.iso_file }}
+          DATE: ${{ steps.meta.outputs.date }}-${{ steps.meta.outputs.sha_short }}
+          DESKTOP: ${{ matrix.desktop }}
+          FILENAME: ${{ matrix.filename }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          F="$FILENAME"
+          CHANNEL=latest; [[ "$F" == *-gts ]] && { CHANNEL=gts; F="${F%-gts}"; }
+          case "$F" in
+            *-nvidia-open) GPU=nvidia-open ;;
+            *)             GPU=nvidia ;;
+          esac
+          F="${F#fedora-}"
+          SUB="$DATE/${F%-$GPU}/$GPU/$CHANNEL/$ARCH"
+
+          install -m 700 -d ~/.ssh
+          install -m 600 /dev/stdin ~/.ssh/sf_key <<< "$SF_SSH_KEY"
+          ssh-keyscan frs.sourceforge.net >> ~/.ssh/known_hosts
+
+          SSH_CMD="ssh -i ~/.ssh/sf_key -o WarnWeakCrypto=no -o ConnectTimeout=30 -o ServerAliveInterval=30"
+          REMOTE_BASE="/home/frs/project/$SF_PROJECT/$SUB"
+
+          REMOTE="$SF_USER,$SF_PROJECT@frs.sourceforge.net"
+
+          STAGE=$(mktemp -d)
+          mkdir -p "$STAGE/$SUB"
+          retry() {
+            local n
+            for n in 1 2 3 4 5; do
+              "$@" && return 0
+              echo "Attempt $n failed, retrying in 20s..." >&2
+              sleep 20
+            done
+            return 1
+          }
+
+          retry rsync -r -e "$SSH_CMD" "$STAGE/" "$REMOTE:/home/frs/project/$SF_PROJECT/"
+
+          # SourceForge blocks downloads over 10 GB
+          FILES=("$DIR/$ISO" "$DIR/$ISO-CHECKSUM")
+          if [ "$(stat -c%s "$DIR/$ISO")" -ge 10000000000 ]; then
+            command -v 7z >/dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
+            mkdir -p "$DIR/parts"
+            7z a -v9g -mx0 -mmt=on "$DIR/parts/$ISO.7z" "$DIR/$ISO"
+            FILES=("$DIR/parts/$ISO".7z.* "$DIR/$ISO-CHECKSUM")
+          fi
+
+          retry rsync -av --partial --inplace -e "$SSH_CMD" \
+            "${FILES[@]}" \
+            "$REMOTE:$REMOTE_BASE/"
+
+      - name: Set SourceForge default download
+        if: matrix.filename == 'fedora-cosmic-nvidia-open' && matrix.arch == 'x86_64'
+        shell: bash
+        env:
+          SF_API_KEY: ${{ secrets.SF_API_KEY }}
+          SF_PROJECT: bluebuild-nvidia
+          ISO: ${{ steps.iso_name.outputs.iso_file }}
+          DIR: ${{ steps.final_path.outputs.iso_path }}
+          FOLDER: ${{ steps.meta.outputs.date }}-${{ steps.meta.outputs.sha_short }}
+        run: |
+          [ -d "$DIR/parts" ] && ISO="$ISO.7z.001"
+          RESPONSE=$(curl -fsS -H "Accept: application/json" -X PUT \
+            -d "default=windows&default=mac&default=linux&default=bsd&default=solaris&default=others" \
+            -d "api_key=$SF_API_KEY" \
+            "https://sourceforge.net/projects/$SF_PROJECT/files/$FOLDER/cosmic/nvidia-open/latest/x86_64/$ISO")
+          echo "$RESPONSE" | jq -e '.error | not' > /dev/null || { echo "SourceForge API error: $(echo "$RESPONSE" | jq -r .error)" >&2; exit 1; }
+
+  cleanup-sourceforge:
+    name: Delete old SourceForge uploads
+    needs: [generate-iso-matrix, build]
+    if: ${{ always() && needs.generate-iso-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete SourceForge folders older than 3 days
+        shell: bash
+        env:
+          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+          SF_USER: shadowelixir
+          SF_PROJECT: bluebuild-nvidia
+          KEEP_DAYS: "3"
+        run: |
+          install -m 700 -d ~/.ssh
+          install -m 600 /dev/stdin ~/.ssh/sf_key <<< "$SF_SSH_KEY"
+          ssh-keyscan frs.sourceforge.net >> ~/.ssh/known_hosts
+
+          SSH_CMD="ssh -i ~/.ssh/sf_key -o WarnWeakCrypto=no -o ConnectTimeout=30 -o ServerAliveInterval=30"
+          REMOTE="$SF_USER,$SF_PROJECT@frs.sourceforge.net:/home/frs/project/$SF_PROJECT/"
+          CUTOFF=$(date -u -d "$KEEP_DAYS days ago" +%Y%m%d)
+          EMPTY=$(mktemp -d)
+
+          # Top-level folders are named <YYYYMMDD>-<commit>
+          LISTING=$(rsync --list-only --timeout=60 -e "$SSH_CMD" "$REMOTE") || { echo "Could not list SourceForge, skipping cleanup" >&2; exit 0; }
+          echo "$LISTING" | awk '$1 ~ /^d/ {print $NF}' | grep -E '^[0-9]{8}-' | while read -r name; do
+            if [ "${name:0:8}" -lt "$CUTOFF" ]; then
+              echo "Deleting $name"
+              rsync -r --delete --timeout=120 \
+                --include="$name/***" --exclude='*' \
+                -e "$SSH_CMD" "$EMPTY/" "$REMOTE" || echo "Failed to delete $name" >&2
+            fi
+          done

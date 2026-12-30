@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BlueBuild + uBlue NVIDIA</title>
+    <link rel="icon" href="https://github.com/blue-build.png?size=64">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="container">
+
+    <header class="brand-header">
+        <h1 class="brand-title"><img class="brand-logo" src="https://github.com/blue-build.png?size=64" alt="">BlueBuild + uBlue NVIDIA</h1>
+        <p class="brand-subtitle">x86-64 ISOs of the <a href="https://github.com/blue-build/base-images" target="_blank">BlueBuild base images</a> with Universal Blue signed kernel and NVIDIA drivers, for EACv2 compatibility.</p>
+    </header>
+
+    <div class="main-layout">
+
+        <div class="section-divider-tag">DOWNLOAD</div>
+
+        <div id="step-de" class="step-section">
+            <h2><span class="step-num">1</span>. Image</h2>
+            <p class="subtitle">Choose the Fedora image you want to install.</p>
+
+            <div class="selector-grid" data-step="de">
+                <button class="option-btn" data-value="cosmic">
+                    <h3>COSMIC</h3>
+                    <p>Fedora COSMIC Atomic.</p>
+                </button>
+                <button class="option-btn" data-value="silverblue">
+                    <h3>GNOME</h3>
+                    <p>Fedora Silverblue.</p>
+                </button>
+                <button class="option-btn" data-value="kinoite">
+                    <h3>KDE Plasma</h3>
+                    <p>Fedora Kinoite.</p>
+                </button>
+                <button class="option-btn" data-value="base">
+                    <h3>Fedora Base</h3>
+                    <p>Fedora desktop-free.</p>
+                </button>
+            </div>
+        </div>
+
+        <div id="step-gpu" class="step-section conditional-step">
+            <h2><span class="step-num">2</span>. Graphics Drivers</h2>
+            <p class="subtitle">Select the drivers your graphics hardware requires.</p>
+
+            <div class="selector-grid" data-step="gpu">
+                <button class="option-btn" data-value="-nvidia-open">
+                    <h3>NVIDIA Open</h3>
+                    <p>Includes modern drivers for GTX 16xx and RTX series cards.</p>
+                </button>
+                <button class="option-btn" data-value="-nvidia">
+                    <h3>NVIDIA Closed</h3>
+                    <p>Includes 580 LTS closed modules, for older cards such as GTX 9xx and 10xx.</p>
+                </button>
+            </div>
+        </div>
+
+        <div id="step-channel" class="step-section conditional-step">
+            <h2><span class="step-num">3</span>. Release</h2>
+            <p class="subtitle">Select which Fedora release track to install.</p>
+
+            <div class="selector-grid" data-step="channel">
+                <button class="option-btn" data-value="">
+                    <h3>Latest</h3>
+                    <p>Newest Fedora release with the most recent upstream updates.</p>
+                </button>
+                <button class="option-btn" data-value="-gts">
+                    <h3>GTS</h3>
+                    <p>Grand Touring Support: the previous Fedora release, a more conservative pick.</p>
+                </button>
+            </div>
+        </div>
+
+        <div id="final-download" class="conditional-step">
+            <div class="download-box" style="padding: 1rem; background: transparent; border: none; text-align: center;">
+                <a href="#" class="dynamic-download-trigger download-btn">Download ISO</a>
+                <p id="split-note" class="conditional-step" style="text-align: center; color: #8b949e; font-size: 0.85rem; max-width: 520px; margin: 0.75rem auto;"></p>
+                <a id="fallback-download" href="#" class="conditional-step" style="display: block; text-align: center; color: #8b949e; font-size: 0.85rem;">Download not working? Try the GitHub mirror</a>
+            </div>
+            <p id="nvidia-note" class="subtitle" style="text-align:center; display:none;">Secure Boot with NVIDIA: the installer queues the Universal Blue signing key for enrollment. On the next reboot choose <b>Enroll MOK</b> and enter the password <code>universalblue</code>.</p>
+            <p id="base-note" class="subtitle" style="text-align:center; display:none;">Fedora Base is installed without a desktop environment. LXQt is used only in the live installer.</p>
+        </div>
+
+        <div style="text-align: center; margin-top: 1.5rem; display: flex; flex-direction: column; align-items: center;">
+            <a href="https://github.com/blue-build/base-images" target="_blank" style="color: #8b949e; text-decoration: none; font-size: 0.85rem;">BlueBuild Base Images</a>
+            <a href="https://github.com/ShadowElixir/bluebuild-nvidia" target="_blank" style="color: #8b949e; text-decoration: none; font-size: 0.85rem; opacity: 0.8; margin-top: 0.15rem;">ISO build source &amp; website</a>
+        </div>
+
+    </div>
+
+</div>
+
+<script src="app.js"></script>
+
+</body>
+</html>
